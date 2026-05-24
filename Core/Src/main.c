@@ -22,6 +22,8 @@
 /* Private includes ----------------------------------------------------------*/
 /* USER CODE BEGIN Includes */
 
+#include <string.h>
+
 /* USER CODE END Includes */
 
 /* Private typedef -----------------------------------------------------------*/
@@ -32,10 +34,25 @@
 /* Private define ------------------------------------------------------------*/
 /* USER CODE BEGIN PD */
 
+#define UART_TX_BUFFER_SIZE 128
+
+#define INTRO_DELAY 500
+#define INTRO_TEXT  "Simple 4 channel voltmeter for NUCLEO-G474RE board"
+
+#define ADC_CHANNELS 4
+#define ADC_SAMPLES 1024
+
 /* USER CODE END PD */
 
 /* Private macro -------------------------------------------------------------*/
 /* USER CODE BEGIN PM */
+
+#define UART_TX(...)                                                                      \
+  do {                                                                                    \
+    int __n = snprintf(uart_tx_buffer, UART_TX_BUFFER_SIZE, __VA_ARGS__);                 \
+    if (__n > 0 && __n < UART_TX_BUFFER_SIZE)                                             \
+      HAL_UART_Transmit(&huart1, (uint8_t*)uart_tx_buffer, (uint16_t)__n, HAL_MAX_DELAY); \
+  } while (0)
 
 /* USER CODE END PM */
 
@@ -48,6 +65,15 @@ UART_HandleTypeDef huart1;
 
 /* USER CODE BEGIN PV */
 
+static char uart_tx_buffer[UART_TX_BUFFER_SIZE];
+
+static const uint32_t adc_channel_map[ADC_CHANNELS] = {
+    ADC_CHANNEL_6,
+    ADC_CHANNEL_7,
+    ADC_CHANNEL_8,
+    ADC_CHANNEL_9
+};
+
 /* USER CODE END PV */
 
 /* Private function prototypes -----------------------------------------------*/
@@ -56,6 +82,13 @@ static void MX_GPIO_Init(void);
 static void MX_ADC1_Init(void);
 static void MX_USART1_UART_Init(void);
 /* USER CODE BEGIN PFP */
+
+void Intro(void);
+
+void Wait_Next(uint32_t *now, uint32_t interval);
+
+void ADC_Configure_Channel(uint32_t ch);
+void ADC_Convert(uint32_t ch, uint32_t* val);
 
 /* USER CODE END PFP */
 
@@ -97,6 +130,19 @@ int main(void)
   MX_USART1_UART_Init();
   /* USER CODE BEGIN 2 */
 
+  Intro();
+
+  UART_TX("%lu: Starting ADC Calibration...", HAL_GetTick());
+  uint32_t start = HAL_GetTick();
+  HAL_StatusTypeDef r = HAL_ADCEx_Calibration_Start(&hadc1, ADC_SINGLE_ENDED);
+  uint32_t end = HAL_GetTick();
+  if (r != HAL_OK)
+  {
+    UART_TX(" fail (%lu ms): %u\r\n", end - start, r);
+    Error_Handler();
+  }
+  UART_TX(" ok (%lu ms)\r\n", end - start);
+
   /* USER CODE END 2 */
 
   /* Initialize led */
@@ -119,14 +165,32 @@ int main(void)
   /* Infinite loop */
   /* USER CODE BEGIN WHILE */
 
-  BSP_LED_On(LED_GREEN);
-
+  uint32_t adc_val, adc_vals[4], adc_cycle = 0, now = HAL_GetTick();
   while (1)
   {
+    adc_cycle++;
 
-    HAL_Delay(250);
+    BSP_LED_On(LED_GREEN);
 
-    BSP_LED_Toggle(LED_GREEN);
+    memset(adc_vals, 0, sizeof(adc_vals));
+
+    for (int i = 0; i < ADC_SAMPLES; i++)
+    {
+      for (uint32_t ch = 0; ch < ADC_CHANNELS; ch++)
+      {
+        ADC_Configure_Channel(ch);
+        ADC_Convert(ch, &adc_val);
+
+        adc_vals[ch] += adc_val;
+      }
+    }
+
+    UART_TX("%lu,%lu,%lu,%lu,%lu,%lu\r\n",
+      now, adc_cycle, adc_vals[0], adc_vals[1], adc_vals[2], adc_vals[3]);
+
+    BSP_LED_Off(LED_GREEN);
+
+    Wait_Next(&now, 1000);
 
     /* USER CODE END WHILE */
 
@@ -194,7 +258,6 @@ static void MX_ADC1_Init(void)
   /* USER CODE END ADC1_Init 0 */
 
   ADC_MultiModeTypeDef multimode = {0};
-  ADC_ChannelConfTypeDef sConfig = {0};
 
   /* USER CODE BEGIN ADC1_Init 1 */
 
@@ -227,19 +290,6 @@ static void MX_ADC1_Init(void)
   */
   multimode.Mode = ADC_MODE_INDEPENDENT;
   if (HAL_ADCEx_MultiModeConfigChannel(&hadc1, &multimode) != HAL_OK)
-  {
-    Error_Handler();
-  }
-
-  /** Configure Regular Channel
-  */
-  sConfig.Channel = ADC_CHANNEL_6;
-  sConfig.Rank = ADC_REGULAR_RANK_1;
-  sConfig.SamplingTime = ADC_SAMPLETIME_2CYCLES_5;
-  sConfig.SingleDiff = ADC_SINGLE_ENDED;
-  sConfig.OffsetNumber = ADC_OFFSET_NONE;
-  sConfig.Offset = 0;
-  if (HAL_ADC_ConfigChannel(&hadc1, &sConfig) != HAL_OK)
   {
     Error_Handler();
   }
@@ -320,6 +370,74 @@ static void MX_GPIO_Init(void)
 }
 
 /* USER CODE BEGIN 4 */
+
+void Intro(void)
+{
+  *uart_tx_buffer = '.';
+  for (int i = 0; i < 10; i++)
+  {
+    HAL_Delay(INTRO_DELAY);
+    HAL_UART_Transmit(&huart1, (uint8_t*)uart_tx_buffer, 1, HAL_MAX_DELAY);
+  }
+
+  UART_TX("\r\n%lu: %s\r\n\n", HAL_GetTick(), INTRO_TEXT);
+}
+
+void Wait_Next(uint32_t *now, uint32_t interval)
+{
+  uint32_t target = (*now / interval + 1) * interval;
+  while (*now < target)
+  {
+    HAL_Delay(1);
+    *now = HAL_GetTick();
+  }
+}
+
+void ADC_Configure_Channel(uint32_t ch)
+{
+  /** Configure Regular Channel
+  */
+  static ADC_ChannelConfTypeDef adc_ch_config = {
+    .Channel = adc_channel_map[0],
+    .Rank = ADC_REGULAR_RANK_1,
+    .SamplingTime = ADC_SAMPLETIME_640CYCLES_5,
+    .SingleDiff = ADC_SINGLE_ENDED,
+    .OffsetNumber = ADC_OFFSET_NONE,
+    .Offset = 0,
+    .OffsetSign = ADC_OFFSET_SIGN_NEGATIVE,
+    .OffsetSaturation = DISABLE
+  };
+
+  adc_ch_config.Channel = adc_channel_map[ch];
+  HAL_StatusTypeDef r = HAL_ADC_ConfigChannel(&hadc1, &adc_ch_config);
+  if (r != HAL_OK)
+  {
+    UART_TX("%lu: ADC failed to configure channel %lu: %u. Halt\r\n", HAL_GetTick(), ch, r);
+    Error_Handler();
+  }
+}
+
+void ADC_Convert(uint32_t ch, uint32_t* val)
+{
+  HAL_StatusTypeDef r = HAL_ADC_Start(&hadc1);
+  if (r != HAL_OK)
+  {
+    UART_TX("%lu: ADC failed to start on channel %lu: %u. Halt\r\n", HAL_GetTick(), ch, r);
+    Error_Handler();
+  }
+
+  r = HAL_ADC_PollForConversion(&hadc1, HAL_MAX_DELAY);
+  if (r != HAL_OK)
+  {
+    UART_TX("%lu: ADC poll failed on channel %lu: %u. Halt\r\n", HAL_GetTick(), ch, r);
+    HAL_ADC_Stop(&hadc1);
+    Error_Handler();
+  }
+
+  *val = HAL_ADC_GetValue(&hadc1);
+
+  HAL_ADC_Stop(&hadc1);
+}
 
 /* USER CODE END 4 */
 
